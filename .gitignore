@@ -1,0 +1,12 @@
+﻿node_modules/
+dist/
+.env
+backend/.env
+backend/.venv/
+backend/__pycache__/
+backend/*.db
+backend/uploads/
+.nanovision-backup-*/
+
+# Trained model checkpoints
+*.pth

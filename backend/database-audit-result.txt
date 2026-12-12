@@ -1,0 +1,13 @@
+========== DATABASE CONNECTION TEST ==========
+Database engine: postgresql
+SQL connection: SUCCESS
+SELECT 1: 1
+Database tables: ['inspections']
+Table count: 1
+
+========== SUPABASE STORAGE TEST ==========
+Client initialized: True
+Storage connection: SUCCESS
+Buckets: []
+
+========== TEST COMPLETE ==========

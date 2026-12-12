@@ -1,0 +1,1411 @@
+﻿
+===============================================================================================
+NANOVISION-AI PATCH DIAGNOSTICS
+===============================================================================================
+Collected: 2026-12-12 14:08:12
+Root: C:\Users\Admin\Downloads\NANOVISION-AI
+Purpose: Build one integrated DINOv2 + Groq vision fallback patch.
+No source files modified.
+
+===============================================================================================
+FILE: backend\app\main.py
+===============================================================================================
+import os
+import uuid
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+from collections import Counter
+
+from dotenv import load_dotenv
+from app.inference import infer_image_bytes, model_status as detector_status
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sqlalchemy import create_engine, Column, String, Integer, DateTime, Text, text
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+UPLOAD_DIR = BASE_DIR / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+
+if not DATABASE_URL:
+    DATABASE_URL = f"sqlite:///{(BASE_DIR / 'nanovision.db').as_posix()}"
+
+engine_args = {"pool_pre_ping": True}
+if DATABASE_URL.startswith("sqlite"):
+    engine_args["connect_args"] = {"check_same_thread": False}
+
+engine = create_engine(DATABASE_URL, **engine_args)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base = declarative_base()
+
+class Inspection(Base):
+    __tablename__ = "inspections"
+    id = Column(String, primary_key=True, index=True)
+    file_name = Column(String, nullable=False)
+    storage_path = Column(String, nullable=False)
+    content_type = Column(String, nullable=False)
+    file_size = Column(Integer, nullable=False)
+    status = Column(String, default="awaiting_model", nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    detections_json = Column(Text, default="[]")
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title="NANOVISION-AI API",
+    description="Semiconductor and PCB defect inspection platform API",
+    version="1.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "nanovision-inspections")
+supabase_client = None
+
+if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
+    try:
+        from supabase import create_client
+        supabase_client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+    except Exception as exc:
+        print("Supabase Storage initialization warning:", str(exc))
+
+def database_status():
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        return "supabase_postgres" if DATABASE_URL.startswith("postgresql") else "sqlite_local"
+    except Exception:
+        return "unavailable"
+
+def storage_status():
+    return "supabase_storage" if supabase_client else "local_storage"
+
+@app.get("/")
+def root():
+    return {
+        "name": "NANOVISION-AI",
+        "description": "Semiconductor and PCB visual intelligence platform",
+        "docs": "/docs"
+    }
+
+@app.get("/api/v1/health")
+def health():
+    db = database_status()
+    return {
+        "api": "online",
+        "model": detector_status()["status"],
+        "database": db,
+        "storage": storage_status(),
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+
+@app.get("/api/v1/model/status")
+def model_status():
+    return detector_status()
+
+
+@app.post("/api/v1/inspections")
+async def create_inspection(file: UploadFile = File(...)):
+    allowed = {"image/jpeg", "image/png", "image/webp"}
+    if file.content_type not in allowed:
+        raise HTTPException(status_code=415, detail="Upload a JPG, PNG, or WEBP image.")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+    if len(content) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Maximum upload size is 15 MB.")
+
+    inspection_id = str(uuid.uuid4())
+    safe_name = Path(file.filename or "pcb-image").name
+    extension = Path(safe_name).suffix.lower() or ".img"
+    object_name = f"{inspection_id}{extension}"
+    local_path = UPLOAD_DIR / object_name
+    local_path.write_bytes(content)
+    storage_path = str(local_path.relative_to(BASE_DIR))
+
+    if supabase_client:
+        try:
+            supabase_client.storage.from_(SUPABASE_BUCKET).upload(
+                object_name, content,
+                {"content-type": file.content_type, "upsert": "true"}
+            )
+            storage_path = f"{SUPABASE_BUCKET}/{object_name}"
+        except Exception as exc:
+            print("Supabase upload failed; local copy retained:", str(exc))
+
+    record = Inspection(
+        id=inspection_id,
+        file_name=safe_name,
+        storage_path=storage_path,
+        content_type=file.content_type,
+        file_size=len(content),
+        status="processing",
+        detections_json="[]"
+    )
+    db = SessionLocal()
+    try:
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Could not save inspection record.")
+    finally:
+        db.close()
+
+    try:
+        result = infer_image_bytes(content)
+        db = SessionLocal()
+        try:
+            saved = db.query(Inspection).filter(Inspection.id == inspection_id).first()
+            saved.detections_json = __import__("json").dumps(result)
+            saved.status = "completed"
+            db.commit()
+            db.refresh(saved)
+            return serialize_inspection(saved)
+        finally:
+            db.close()
+    except Exception as exc:
+        print("NANOVISION inference failed:", repr(exc))
+        db = SessionLocal()
+        try:
+            saved = db.query(Inspection).filter(Inspection.id == inspection_id).first()
+            if saved:
+                saved.status = "inference_failed"
+                db.commit()
+        finally:
+            db.close()
+        raise HTTPException(
+            status_code=503,
+            detail="Image was stored, but model inference failed. Check backend logs and model status."
+        )
+
+def serialize_inspection(record):
+    return {
+        "id": record.id,
+        "file_name": record.file_name,
+        "storage_path": record.storage_path,
+        "content_type": record.content_type,
+        "file_size": record.file_size,
+        "status": record.status,
+        "created_at": record.created_at.isoformat() if record.created_at else None,
+        "detections": (
+            __import__("json").loads(record.detections_json or "{}")
+            .get("detections", [])
+            if record.detections_json else []
+        ),
+        "inference": (
+            __import__("json").loads(record.detections_json or "{}")
+            if record.detections_json and record.detections_json != "[]"
+            else None
+        )
+    }
+
+@app.get("/api/v1/inspections")
+def list_inspections():
+    db = SessionLocal()
+    try:
+        records = db.query(Inspection).order_by(Inspection.created_at.desc()).limit(100).all()
+        return [serialize_inspection(item) for item in records]
+    finally:
+        db.close()
+
+@app.get("/api/v1/inspections/{inspection_id}")
+def get_inspection(inspection_id: str):
+    db = SessionLocal()
+    try:
+        record = db.query(Inspection).filter(Inspection.id == inspection_id).first()
+        if not record:
+            raise HTTPException(status_code=404, detail="Inspection not found.")
+        return serialize_inspection(record)
+    finally:
+        db.close()
+
+@app.get("/api/v1/analytics/overview")
+def analytics_overview():
+    db = SessionLocal()
+    try:
+        records = db.query(Inspection).all()
+        counts = Counter()
+        today = datetime.now(timezone.utc).date()
+        for record in records:
+            created = record.created_at
+            if created:
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                counts[created.date().isoformat()] += 1
+
+        activity = []
+        for offset in range(6, -1, -1):
+            day = today - timedelta(days=offset)
+            activity.append({
+                "day": day.strftime("%a"),
+                "date": day.isoformat(),
+                "inspections": counts.get(day.isoformat(), 0)
+            })
+
+        return {
+            "total": len(records),
+            "pending": sum(1 for item in records if item.status == "awaiting_model"),
+            "activity": activity
+        }
+    finally:
+        db.close()
+
+class ChatRequest(BaseModel):
+    message: str
+
+@app.post("/api/v1/chat")
+def project_chat(request: ChatRequest):
+    question = request.message.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+    if len(question) > 4000:
+        raise HTTPException(status_code=413, detail="Message is too long.")
+
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="Groq is not configured. Add GROQ_API_KEY to backend/.env.")
+
+    try:
+        from groq import Groq
+        client = Groq(api_key=<REDACTED>
+        completion = client.chat.completions.create(
+            model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are Nano AI, the technical assistant for NANOVISION-AI. "
+                        "Explain the project accurately and clearly. The current research "
+                        "architecture is DINOv2 ViT-Base/14 with a custom DETR-style detector, "
+                        "100 object queries, six PCB defect classes, and 518x518 image tiles. "
+                        "The model is not yet integrated into the web backend, so never claim "
+                        "that uploaded images have already been analyzed. The platform stores "
+                        "inspection records and awaits model integration. Do not invent metrics."
+                    )
+                },
+                {"role": "user", "content": question}
+            ],
+            temperature=0.3,
+            max_completion_tokens=900
+        )
+        reply = completion.choices[0].message.content or "I could not produce a response."
+        return {"reply": reply}
+    except Exception as exc:
+        print("Groq request failed:", str(exc))
+        raise HTTPException(status_code=502, detail="The Groq assistant request failed. Check the API key, model name, and account limits.")
+
+
+
+===============================================================================================
+FILE: backend\app\inference.py
+===============================================================================================
+import io
+import os
+import threading
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+from transformers import AutoConfig, Dinov2Model
+
+ROOT = Path(__file__).resolve().parents[1]
+CHECKPOINT = ROOT / "models" / "dinov2_pcb_detector_best.pth"
+
+CLASSES = [
+    "missing_hole",
+    "mouse_bite",
+    "open_circuit",
+    "short",
+    "spur",
+    "spurious_copper"
+]
+
+NUM_CLASSES = 6
+NUM_QUERIES = 100
+HIDDEN_DIM = 256
+TILE = 518
+STRIDE = 388
+CONFIDENCE_THRESHOLD = float(os.getenv("NANOVISION_CONFIDENCE_THRESHOLD", "0.25"))
+NMS_THRESHOLD = 0.50
+
+torch.set_num_threads(max(1, min(4, os.cpu_count() or 2)))
+
+class MLP(nn.Module):
+    def __init__(self, input_dim, hidden_dim, output_dim, layers):
+        super().__init__()
+        modules = []
+        for i in range(layers):
+            in_dim = input_dim if i == 0 else hidden_dim
+            out_dim = output_dim if i == layers - 1 else hidden_dim
+            modules.append(nn.Linear(in_dim, out_dim))
+            if i < layers - 1:
+                modules.append(nn.ReLU())
+        self.network = nn.Sequential(*modules)
+
+    def forward(self, x):
+        return self.network(x)
+
+class DINOv2PCBDETR(nn.Module):
+    def __init__(self, backbone):
+        super().__init__()
+        self.backbone = backbone
+        for parameter in self.backbone.parameters():
+            parameter.requires_grad = False
+
+        self.input_projection = nn.Linear(768, HIDDEN_DIM)
+        self.row_embedding = nn.Embedding(37, HIDDEN_DIM // 2)
+        self.col_embedding = nn.Embedding(37, HIDDEN_DIM // 2)
+        self.query_embedding = nn.Embedding(NUM_QUERIES, HIDDEN_DIM)
+
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=HIDDEN_DIM,
+            nhead=8,
+            dim_feedforward=1024,
+            dropout=0.1,
+            batch_first=True,
+            norm_first=True
+        )
+        self.decoder = nn.TransformerDecoder(
+            decoder_layer,
+            num_layers=6,
+            norm=nn.LayerNorm(HIDDEN_DIM)
+        )
+        self.class_head = nn.Linear(HIDDEN_DIM, NUM_CLASSES + 1)
+        self.box_head = MLP(HIDDEN_DIM, HIDDEN_DIM, 4, 3)
+
+    def positional_encoding(self, device):
+        rows = torch.arange(37, device=device)
+        cols = torch.arange(37, device=device)
+        row_pos = self.row_embedding(rows)
+        col_pos = self.col_embedding(cols)
+        pos = torch.cat([
+            row_pos[:, None, :].expand(37, 37, -1),
+            col_pos[None, :, :].expand(37, 37, -1)
+        ], dim=-1)
+        return pos.reshape(1, 37 * 37, HIDDEN_DIM)
+
+    def forward(self, pixel_values):
+        features = self.backbone(
+            pixel_values=pixel_values,
+            interpolate_pos_encoding=True
+        ).last_hidden_state
+
+        features = features[:, 1:, :]
+        memory = self.input_projection(
+            features.to(dtype=self.input_projection.weight.dtype)
+        )
+        memory = memory + self.positional_encoding(memory.device)
+
+        queries = self.query_embedding.weight.unsqueeze(0)
+        queries = queries.expand(pixel_values.shape[0], -1, -1)
+
+        decoded = self.decoder(tgt=queries, memory=memory)
+
+        return {
+            "pred_logits": self.class_head(decoded),
+            "pred_boxes": self.box_head(decoded).sigmoid()
+        }
+
+_model = None
+_model_error = None
+_lock = threading.Lock()
+
+def load_model():
+    global _model, _model_error
+
+    if _model is not None:
+        return _model
+
+    with _lock:
+        if _model is not None:
+            return _model
+
+        if _model_error:
+            raise RuntimeError(_model_error)
+
+        try:
+            if not CHECKPOINT.is_file():
+                raise FileNotFoundError(f"Checkpoint missing: {CHECKPOINT}")
+
+            config = AutoConfig.from_pretrained(
+                "facebook/dinov2-base",
+                revision="f9e44c814b77203eaa57a6bdbbd535f21ede1415"
+            )
+
+            backbone = Dinov2Model(config)
+            detector = DINOv2PCBDETR(backbone)
+
+            try:
+                checkpoint = torch.load(
+                    CHECKPOINT,
+                    map_location="cpu",
+                    weights_only=True
+                )
+            except TypeError:
+                checkpoint = torch.load(CHECKPOINT, map_location="cpu")
+
+            if isinstance(checkpoint, dict):
+                state = checkpoint
+                for key in (
+                    "model_state_dict",
+                    "state_dict",
+                    "model",
+                    "model_state"
+                ):
+                    if key in checkpoint and isinstance(checkpoint[key], dict):
+                        state = checkpoint[key]
+                        break
+            else:
+                raise RuntimeError("Unsupported checkpoint format.")
+
+            if not isinstance(state, dict):
+                raise RuntimeError("Checkpoint does not contain a state dictionary.")
+
+            # Remove common training-wrapper prefixes only when every key has them.
+            for prefix in ("module.", "model."):
+                if state and all(k.startswith(prefix) for k in state):
+                    state = {k[len(prefix):]: v for k, v in state.items()}
+
+            _expected = set(detector.state_dict())
+            _pairs = (
+                (".attention.q_proj.", ".attention.attention.query."),
+                (".attention.k_proj.", ".attention.attention.key."),
+                (".attention.v_proj.", ".attention.attention.value."),
+                (".attention.o_proj.", ".attention.output.dense."),
+            )
+            _compatible_state = {}
+            for _key, _value in state.items():
+                _new_key = _key
+                if _key not in _expected:
+                    for _a, _b in _pairs:
+                        for _src, _dst in ((_a, _b), (_b, _a)):
+                            _candidate = _key.replace(_src, _dst)
+                            if _candidate != _key and _candidate in _expected:
+                                _new_key = _candidate
+                if _new_key in _compatible_state:
+                    raise RuntimeError(f"Checkpoint key collision: {_key} -> {_new_key}")
+                _compatible_state[_new_key] = _value
+            detector.load_state_dict(_compatible_state, strict=True)
+            detector.eval()
+            detector.to("cpu")
+
+            _model = detector
+            print("NANOVISION: strict checkpoint loading successful.")
+            return _model
+
+        except Exception as exc:
+            _model_error = f"{type(exc).__name__}: {exc}"
+            print("NANOVISION model initialization failed:", _model_error)
+            raise RuntimeError(_model_error) from exc
+
+def model_status():
+    try:
+        load_model()
+        return {
+            "status": "ready",
+            "architecture": "DINOv2 ViT-Base/14 + custom DETR",
+            "device": "cpu",
+            "checkpoint": CHECKPOINT.name,
+            "classes": CLASSES,
+            "image_size": TILE,
+            "confidence_threshold": CONFIDENCE_THRESHOLD
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "architecture": "DINOv2 ViT-Base/14 + custom DETR",
+            "device": "cpu",
+            "message": str(exc)
+        }
+
+def tile_starts(length):
+    if length <= TILE:
+        return [0]
+
+    starts = list(range(0, length - TILE + 1, STRIDE))
+    if starts[-1] != length - TILE:
+        starts.append(length - TILE)
+    return starts
+
+
+# Reuse normalization tensors instead of recreating them for every tile.
+_IMAGE_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+_IMAGE_STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+
+def make_tensor(image):
+    image = image.convert("RGB")
+    pixels = torch.from_numpy(
+        __import__("numpy").array(image, dtype="uint8")
+    ).permute(2, 0, 1).to(dtype=torch.float32).div_(255.0)
+
+    return (pixels.unsqueeze(0) - _IMAGE_MEAN) / _IMAGE_STD
+
+
+def box_iou(a, b):
+    x1 = max(a[0], b[0])
+    y1 = max(a[1], b[1])
+    x2 = min(a[2], b[2])
+    y2 = min(a[3], b[3])
+
+    intersection = max(0, x2-x1) * max(0, y2-y1)
+    area_a = max(0, a[2]-a[0]) * max(0, a[3]-a[1])
+    area_b = max(0, b[2]-b[0]) * max(0, b[3]-b[1])
+    union = area_a + area_b - intersection
+
+    return intersection / union if union > 0 else 0.0
+
+def class_nms(detections):
+    kept = []
+
+    for class_id in range(NUM_CLASSES):
+        candidates = [
+            d for d in detections if d["class_id"] == class_id
+        ]
+        candidates.sort(key=lambda d: d["confidence"], reverse=True)
+
+        selected = []
+        while candidates:
+            current = candidates.pop(0)
+            selected.append(current)
+            candidates = [
+                item for item in candidates
+                if box_iou(current["box"], item["box"]) < NMS_THRESHOLD
+            ]
+
+        kept.extend(selected)
+
+    return sorted(
+        kept,
+        key=lambda d: d["confidence"],
+        reverse=True
+    )
+
+
+def infer_image_bytes(content):
+    import time
+
+    total_start = time.perf_counter()
+    preprocess_seconds = 0.0
+    inference_seconds = 0.0
+    postprocess_seconds = 0.0
+
+    detector = load_model()
+
+    image = Image.open(io.BytesIO(content)).convert("RGB")
+    width, height = image.size
+
+    if width < 1 or height < 1:
+        raise ValueError("Invalid image dimensions.")
+
+    xs = tile_starts(width)
+    ys = tile_starts(height)
+
+    # Two tiles per forward pass is a conservative starting point
+    # for CPU inference on the available machine.
+    batch_size = max(
+        1,
+        min(4, int(os.getenv("NANOVISION_TILE_BATCH_SIZE", "2")))
+    )
+
+    tile_items = []
+    for top in ys:
+        for left in xs:
+            tile_start = time.perf_counter()
+
+            tile = image.crop((
+                left,
+                top,
+                min(left + TILE, width),
+                min(top + TILE, height)
+            ))
+
+            if tile.size != (TILE, TILE):
+                padded = Image.new("RGB", (TILE, TILE), (0, 0, 0))
+                padded.paste(tile, (0, 0))
+                tile = padded
+
+            tensor = make_tensor(tile)
+            tile_items.append((left, top, tensor))
+
+            preprocess_seconds += time.perf_counter() - tile_start
+
+    predictions = []
+
+    raw_class_counts = {name: 0 for name in CLASSES}
+    raw_class_counts["no_object"] = 0
+    raw_max_scores = {name: 0.0 for name in CLASSES}
+    raw_no_object_max = 0.0
+    raw_candidates = []
+
+    # Run several independent image tiles through the same model call.
+    for offset in range(0, len(tile_items), batch_size):
+        batch_items = tile_items[offset:offset + batch_size]
+
+        batch_start = time.perf_counter()
+        batch_tensor = torch.cat(
+            [item[2] for item in batch_items],
+            dim=0
+        )
+
+        with torch.inference_mode():
+            output = detector(batch_tensor)
+            probabilities = output["pred_logits"].softmax(-1)
+            boxes_batch = output["pred_boxes"]
+
+        inference_seconds += time.perf_counter() - batch_start
+
+        post_start = time.perf_counter()
+
+        for batch_index, (left, top, _) in enumerate(batch_items):
+            probabilities_one = probabilities[batch_index]
+            boxes_one = boxes_batch[batch_index]
+
+            scores, labels = probabilities_one[:, :NUM_CLASSES].max(-1)
+
+            all_labels = probabilities_one.argmax(-1)
+            for predicted_id in all_labels.tolist():
+                if predicted_id == NUM_CLASSES:
+                    raw_class_counts["no_object"] += 1
+                else:
+                    raw_class_counts[CLASSES[predicted_id]] += 1
+
+            raw_no_object_max = max(
+                raw_no_object_max,
+                float(probabilities_one[:, NUM_CLASSES].max())
+            )
+
+            for class_id, class_name in enumerate(CLASSES):
+                mask = labels == class_id
+                if mask.any():
+                    raw_max_scores[class_name] = max(
+                        raw_max_scores[class_name],
+                        float(scores[mask].max())
+                    )
+
+            indices = scores.topk(min(10, len(scores))).indices.tolist()
+            for query_index in indices:
+                raw_candidates.append({
+                    "class_name": CLASSES[int(labels[query_index])],
+                    "confidence": round(float(scores[query_index]), 6),
+                    "tile_left": left,
+                    "tile_top": top,
+                    "query_index": query_index
+                })
+
+            for i in range(len(scores)):
+                score = float(scores[i])
+
+                if score < CONFIDENCE_THRESHOLD:
+                    continue
+
+                class_id = int(labels[i])
+                cx, cy, bw, bh = [
+                    float(v) for v in boxes_one[i]
+                ]
+
+                x1 = left + (cx - bw / 2) * TILE
+                y1 = top + (cy - bh / 2) * TILE
+                x2 = left + (cx + bw / 2) * TILE
+                y2 = top + (cy + bh / 2) * TILE
+
+                x1 = max(0.0, min(float(width), x1))
+                y1 = max(0.0, min(float(height), y1))
+                x2 = max(0.0, min(float(width), x2))
+                y2 = max(0.0, min(float(height), y2))
+
+                if x2 <= x1 or y2 <= y1:
+                    continue
+
+                predictions.append({
+                    "class_id": class_id,
+                    "class_name": CLASSES[class_id],
+                    "confidence": round(score, 6),
+                    "box": [
+                        round(x1, 2),
+                        round(y1, 2),
+                        round(x2, 2),
+                        round(y2, 2)
+                    ]
+                })
+
+        postprocess_seconds += time.perf_counter() - post_start
+
+        del output, probabilities, boxes_batch, batch_tensor
+
+    nms_start = time.perf_counter()
+    predictions = class_nms(predictions)
+    postprocess_seconds += time.perf_counter() - nms_start
+
+    total_seconds = time.perf_counter() - total_start
+
+    raw_candidates.sort(
+        key=lambda item: item["confidence"], reverse=True
+    )
+
+    return {
+        "image_width": width,
+        "image_height": height,
+        "device": "cpu",
+        "threshold": CONFIDENCE_THRESHOLD,
+        "tile_count": len(tile_items),
+        "tile_batch_size": batch_size,
+        "forward_pass_count": (
+            len(tile_items) + batch_size - 1
+        ) // batch_size,
+        "detection_count": len(predictions),
+        "raw_diagnostics": {
+            "query_count": len(tile_items) * NUM_QUERIES,
+            "class_counts_by_top_probability": raw_class_counts,
+            "maximum_defect_scores_by_class": {
+                name: round(score, 6)
+                for name, score in raw_max_scores.items()
+            },
+            "maximum_no_object_score": round(raw_no_object_max, 6),
+            "top_10_defect_candidates_before_threshold": raw_candidates[:10]
+        },
+        "timing": {
+            "preprocessing_seconds": round(preprocess_seconds, 3),
+            "inference_seconds": round(inference_seconds, 3),
+            "postprocessing_seconds": round(postprocess_seconds, 3),
+            "total_seconds": round(total_seconds, 3)
+        },
+        "detections": predictions
+    }
+
+
+===============================================================================================
+FILE: backend\requirements.txt
+===============================================================================================
+fastapi
+uvicorn[standard]
+sqlalchemy
+psycopg[binary]
+python-multipart
+python-dotenv
+groq
+supabase
+pillow
+
+
+===============================================================================================
+FILE NOT FOUND: backend\pyproject.toml
+===============================================================================================
+Not present at expected path.
+
+===============================================================================================
+FILE: frontend\src\App.jsx
+===============================================================================================
+import { useCallback, useEffect, useState } from "react";
+import { AnimatePresence, motion, useScroll, useSpring } from "framer-motion";
+import { Activity, ArrowDown, ArrowRight, ArrowUpRight, Bot, Cpu, Database, ScanSearch, ShieldCheck, Upload, Menu, X, MessageCircle, Send, Layers3, Microscope, CircuitBoard, RefreshCw, FileImage, Zap, Code2, ExternalLink, CheckCircle2, Clock3, Image as ImageIcon, Sun, Moon } from "lucide-react";
+import {
+  ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid
+} from "recharts";
+
+const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+
+const defects = [
+  ["Missing hole", "Missing or incorrectly formed drilled holes.", "01"],
+  ["Mouse bite", "Irregular edge damage and material loss.", "02"],
+  ["Open circuit", "Discontinuity in an intended electrical path.", "03"],
+  ["Short", "Unintended electrical connection between paths.", "04"],
+  ["Spur", "Unwanted copper extension or protrusion.", "05"],
+  ["Spurious copper", "Unwanted residual copper on the PCB.", "06"]
+];
+
+const stages = [
+  ["01", "Image acquisition", "A high-resolution PCB image enters the inspection pipeline."],
+  ["02", "High-resolution tiling", "Large images are divided into overlapping 518 Ã— 518 patches."],
+  ["03", "Visual representation", "DINOv2 extracts visual features from each image patch."],
+  ["04", "Object detection", "A DETR-style detection head predicts defect classes and bounding boxes."],
+  ["05", "Result consolidation", "Tile predictions can be mapped back to the original image and merged."],
+  ["06", "Human inspection", "Results are presented for review rather than automatically declaring a board defective."]
+];
+
+const reveal = {
+  hidden: { opacity: 0, y: 38 },
+  visible: { opacity: 1, y: 0, transition: { duration: .75, ease: [.2, .7, .2, 1] } }
+};
+
+function SectionTitle({ eyebrow, title, description }) {
+  return (
+    <motion.div className="section-title" variants={reveal}
+      initial="hidden" whileInView="visible" viewport={{ once: true, amount: .2 }}>
+      <span className="eyebrow">{eyebrow}</span>
+      <h2>{title}</h2>
+      {description && <p>{description}</p>}
+    </motion.div>
+  );
+}
+
+function App() {
+  const { scrollYProgress } = useScroll();
+  const progress = useSpring(scrollYProgress, { stiffness: 100, damping: 30 });
+  const [health, setHealth] = useState(null);
+  const [records, setRecords] = useState([]);
+  const [analytics, setAnalytics] = useState({ activity: [], total: 0, pending: 0 });
+  const [loading, setLoading] = useState(true);
+  const [file, setFile] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [chat, setChat] = useState([]);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatBusy, setChatBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [mobileMenu, setMobileMenu] = useState(false);
+  const [active, setActive] = useState("home");
+  const [theme, setTheme] = useState(() => {
+    try {
+      const saved = localStorage.getItem("nanovision-theme");
+      if (saved === "light" || saved === "dark") return saved;
+    } catch {}
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  });
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem("nanovision-theme", theme); } catch {}
+  }, [theme]);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [h, r, a] = await Promise.all([
+        fetch(`${API}/api/v1/health`),
+        fetch(`${API}/api/v1/inspections`),
+        fetch(`${API}/api/v1/analytics/overview`)
+      ]);
+      if (h.ok) setHealth(await h.json());
+      if (r.ok) setRecords(await r.json());
+      if (a.ok) setAnalytics(await a.json());
+    } catch {
+      setHealth({ api: "offline", model: "not_integrated", database: "unavailable", storage: "unavailable" });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    const timer = setInterval(refresh, 10000);
+    return () => clearInterval(timer);
+  }, [refresh]);
+
+  useEffect(() => {
+    const sections = document.querySelectorAll("main section[id]");
+    const observer = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) setActive(entry.target.id);
+      });
+    }, { rootMargin: "-35% 0px -55% 0px" });
+    sections.forEach(section => observer.observe(section));
+    return () => observer.disconnect();
+  }, []);
+
+  async function uploadImage(event) {
+    event.preventDefault();
+    if (!file) return;
+    setUploading(true);
+    setNotice("");
+    try {
+      const body = new FormData();
+      body.append("file", file);
+      const response = await fetch(`${API}/api/v1/inspections`, { method: "POST", body });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Upload failed");
+      setNotice(`Inspection completed: ${result.inference?.detection_count ?? result.detections?.length ?? 0} detections returned by the model.`);
+      setFile(null);
+      event.target.reset();
+      await refresh();
+    } catch (error) {
+      setNotice(`${error.message}. Check that the backend is running.`);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function sendChat(event) {
+    event.preventDefault();
+    if (!message.trim() || chatBusy) return;
+    const question = message.trim();
+    setChat(old => [...old, { role: "user", content: question }]);
+    setMessage("");
+    setChatBusy(true);
+    try {
+      const response = await fetch(`${API}/api/v1/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: question })
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Assistant unavailable");
+      setChat(old => [...old, { role: "assistant", content: result.reply }]);
+    } catch (error) {
+      setChat(old => [...old, {
+        role: "assistant",
+        content: `${error.message}`
+      }]);
+    } finally {
+      setChatBusy(false);
+    }
+  }
+
+  const modelReady = health?.model === "ready";
+  const nav = [
+    ["home", "Home"], ["about", "About"], ["technology", "Technology"],
+    ["inspection", "Inspection"], ["intelligence", "Live data"], ["research", "Research"]
+  ];
+
+  return (
+    <div className={`site-shell ${theme === "dark" ? "theme-dark" : ""}`}>
+      <motion.div className="scroll-progress" style={{ scaleX: progress }} />
+      <div className="topline">
+        <span>NANOVISION-AI / SEMICONDUCTOR INTELLIGENCE</span>
+        <span>RESEARCH PLATFORM Â· 2026</span>
+      </div>
+
+      <header className="navbar">
+        <a className="brand" href="#home" onClick={() => setMobileMenu(false)}>
+          <span className="brand-mark"><CircuitBoard size={21} /></span>
+          <span>NANOVISION<span className="brand-light">.AI</span></span>
+        </a>
+        <nav className={mobileMenu ? "nav-links open" : "nav-links"}>
+          {nav.map(([id, label]) => (
+            <a key={id} className={active === id ? "active" : ""}
+              href={`#${id}`} onClick={() => setMobileMenu(false)}>{label}</a>
+          ))}
+          <a className="nav-cta" href="#inspection" onClick={() => setMobileMenu(false)}>
+            Open inspection <ArrowUpRight size={15} />
+          </a>
+        </nav>
+        <button
+          type="button"
+          className="theme-toggle"
+          onClick={() => setTheme(t => (t === "light" ? "dark" : "light"))}
+          aria-label={theme === "light" ? "Switch to dark mode" : "Switch to light mode"}
+        >
+          {theme === "light" ? <Moon size={17} /> : <Sun size={17} />}
+          <span>{theme === "light" ? "Dark mode" : "Light mode"}</span>
+        </button>
+        <button className="mobile-toggle" onClick={() => setMobileMenu(!mobileMenu)} aria-label="Toggle navigation">
+          {mobileMenu ? <X /> : <Menu />}
+        </button>
+      </header>
+
+      <main>
+        <section id="home" className="hero">
+          <div className="hero-copy">
+            <motion.div initial={{ opacity: 0, y: 22 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: .8 }}>
+              <span className="eyebrow"><span className="live-dot" /> ADVANCED COMPUTER VISION / PCB INSPECTION</span>
+              <h1>Seeing defects.<br /><span>Engineering</span><br />precision.</h1>
+              <p className="hero-description">
+                An intelligent semiconductor inspection platform designed to detect,
+                localize, and understand printed circuit board defects through advanced deep learning.
+              </p>
+              <div className="hero-actions">
+                <a href="#inspection" className="button-dark">Explore inspection <ArrowUpRight size={17} /></a>
+                <a href="#technology" className="text-link">Explore the technology <ArrowDown size={16} /></a>
+              </div>
+            </motion.div>
+            <div className="hero-foot">
+              <span>01 â€” INTELLIGENT INSPECTION</span>
+              <span>HIGH-RESOLUTION PCB ANALYSIS</span>
+            </div>
+          </div>
+          <motion.div className="hero-image"
+            initial={{ clipPath: "inset(50% 0 50% 0)" }}
+            animate={{ clipPath: "inset(0% 0 0% 0)" }}
+            transition={{ duration: 1.2, ease: [.76, 0, .24, 1] }}>
+            <img src="https://images.unsplash.com/photo-1518770660439-4636190af475?auto=format&fit=crop&w=2000&q=90" alt="Macro electronic circuit board" />
+            <div className="image-overlay" />
+            <div className="hero-image-label"><span>FIG 01.</span> ELECTRONIC SYSTEMS / VISUAL INTELLIGENCE</div>
+            <div className="hero-image-stamp"><Cpu size={22} /><span>VISION<br />SYSTEMS</span></div>
+          </motion.div>
+          <div className="hero-bottom"><span>SCROLL TO EXPLORE</span><span className="scroll-line" /></div>
+        </section>
+
+        <section id="about" className="intro section-pad">
+          <div className="intro-aside"><span className="eyebrow">01 / THE PROJECT</span><span className="vertical-note">NANOVISION-AI â€” PROJECT OVERVIEW</span></div>
+          <motion.div variants={reveal} initial="hidden" whileInView="visible" viewport={{ once: true }}>
+            <h2>Making microscopic defects <em>visible.</em></h2>
+            <div className="intro-body">
+              <p>
+                NANOVISION-AI is an AI-powered PCB defect inspection platform.
+                It applies high-resolution computer vision to identify and localize
+                manufacturing defects that can affect circuit reliability and performance.
+              </p>
+              <p>
+                The current research implementation combines a pretrained visual
+                representation model with a trainable object-detection architecture.
+                The platform is designed to connect that model to a persistent,
+                reviewable inspection workflow.
+              </p>
+            </div>
+            <a href="#technology" className="underlined-link">Discover the architecture <ArrowUpRight size={16} /></a>
+          </motion.div>
+        </section>
+
+        <section className="image-break">
+          <img src="https://images.unsplash.com/photo-1581091226825-a6a2a5aee158?auto=format&fit=crop&w=2000&q=85" alt="Engineer working with advanced electronics" />
+          <div className="image-break-caption"><span>ENGINEERING MEETS INTELLIGENCE</span><span>HIGH-RESOLUTION VISUAL ANALYSIS</span></div>
+        </section>
+
+        <section id="technology" className="technology section-pad">
+          <SectionTitle eyebrow="02 / THE TECHNOLOGY"
+            title={<>A modern vision architecture.<br /><em>Built for detail.</em></>}
+            description="The current research implementation combines pretrained visual representations with a trainable object-detection head." />
+          <div className="architecture-grid">
+            <div className="architecture-visual">
+              <div className="architecture-top"><span>MODEL PIPELINE</span><span>01 â€” 05</span></div>
+              <div className="architecture-flow">
+                {[
+                  ["INPUT", "518 Ã— 518 RGB IMAGE", <ImageIcon />],
+                  ["BACKBONE", "DINOv2 ViT-Base / 14", <Cpu />],
+                  ["FEATURES", "1,370 TOKENS Ã— 768", <Layers3 />],
+                  ["DETECTION", "100 OBJECT QUERIES", <ScanSearch />],
+                  ["OUTPUT", "6 DEFECT CLASSES + BOXES", <ShieldCheck />]
+                ].map((item, i) => (
+                  <motion.div className="flow-node" key={item[0]} variants={reveal}
+                    initial="hidden" whileInView="visible" viewport={{ once: true }}>
+                    <span className="flow-number">0{i + 1}</span>
+                    <div><small>{item[0]}</small><strong>{item[1]}</strong></div>
+                    <span className="flow-icon">{item[2]}</span>
+                  </motion.div>
+                ))}
+              </div>
+              <p className="architecture-footnote">Conceptual representation of the implemented model pipeline.</p>
+            </div>
+            <div className="architecture-details">
+              <article><span className="eyebrow">01 / BACKBONE</span><h3>DINOv2 Base</h3><p>Pretrained self-supervised visual features from a DINOv2 Vision Transformer. The backbone weights are frozen while the trainable detection components learn the PCB defect task.</p></article>
+              <article><span className="eyebrow">02 / DETECTION HEAD</span><h3>DETR-style decoder</h3><p>Learned object queries predict defect categories and normalized bounding boxes using a transformer decoder and matching-based training.</p></article>
+              <article><span className="eyebrow">03 / HIGH RESOLUTION</span><h3>518 Ã— 518 patches</h3><p>Overlapping tiles preserve local visual detail. Predictions can be mapped back to the original image and consolidated.</p></article>
+              <article><span className="eyebrow">04 / RESPONSIBLE OUTPUT</span><h3>Human review</h3><p>Detections are decision-support signals. The platform does not automatically certify or reject a manufactured board.</p></article>
+            </div>
+          </div>
+        </section>
+
+        <section className="defects section-pad">
+          <SectionTitle eyebrow="03 / DEFECT TAXONOMY"
+            title={<>Six defect classes.<br /><em>One inspection workflow.</em></>}
+            description="The research dataset contains six PCB defect categories used by the current detector." />
+          <div className="defect-grid">
+            {defects.map(([name, desc, num], i) => (
+              <motion.article key={name} className="defect-card" variants={reveal}
+                initial="hidden" whileInView="visible" viewport={{ once: true }}>
+                <div className="defect-card-top"><span>CLASS {num}</span><ArrowUpRight size={17} /></div>
+                <div className={`defect-art defect-art-${i}`}><div className="defect-crosshair" /><span>{num}</span></div>
+                <h3>{name}</h3><p>{desc}</p>
+              </motion.article>
+            ))}
+          </div>
+        </section>
+
+        <section id="inspection" className="inspection-section section-pad">
+          <SectionTitle eyebrow="04 / INSPECTION STUDIO"
+            title={<>From image to<br /><em>inspection record.</em></>}
+            description="Upload a PCB image for real inference using the trained DINOv2 and DETR detector." />
+          <div className="inspection-layout">
+            <form className="upload-panel" onSubmit={uploadImage}>
+              <div className="panel-heading">
+                <div><span className="eyebrow">NEW INSPECTION</span><h3>Upload PCB image</h3></div>
+                <Upload size={23} />
+              </div>
+              <label className="dropzone">
+                <input type="file" accept="image/png,image/jpeg,image/webp" onChange={e => setFile(e.target.files?.[0] || null)} />
+                <div className="upload-symbol"><Upload size={25} /></div>
+                <strong>{file ? file.name : "Drop an image here"}</strong>
+                <span>or click to browse Â· JPG, PNG, WEBP Â· max 15 MB</span>
+              </label>
+              <button className="button-dark full-button" disabled={!file || uploading}>
+                {uploading ? "Inspecting..." : "Run PCB inspection"} <ArrowUpRight size={16} />
+              </button>
+              {notice && <p className="notice">{notice}</p>}
+              <p className="fine-print">Images are stored by the backend. No defect predictions are fabricated while the model is unavailable.</p>
+            </form>
+            <div className="inspection-status">
+              <div className="panel-heading">
+                <div><span className="eyebrow">SYSTEM READINESS</span><h3>Live system status</h3></div>
+                <RefreshCw size={20} />
+              </div>
+              <div className="status-row"><span>API service</span><strong className={health?.api === "online" ? "status-good" : "status-warn"}><i />{health?.api || "Connecting"}</strong></div>
+              <div className="status-row"><span>Detection model</span><strong className={modelReady ? "status-good" : "status-warn"}><i />{modelReady ? "Ready" : "Not integrated"}</strong></div>
+              <div className="status-row"><span>Database</span><strong><i />{health?.database || "Checking"}</strong></div>
+              <div className="status-row"><span>Image storage</span><strong><i />{health?.storage || "Checking"}</strong></div>
+              <div className="model-callout">
+                <Cpu size={22} />
+                <div><strong>{modelReady ? "Detector loaded" : "Model unavailable"}</strong>
+                  <p>{modelReady ? "The backend has loaded the trained checkpoint." : (health?.model === "error" ? "Model initialization failed. Check backend logs." : "Waiting for model initialization.")}</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="intelligence" className="intelligence section-pad">
+          <SectionTitle eyebrow="05 / PROJECT INTELLIGENCE"
+            title={<>The project, in <em>real time.</em></>}
+            description="Live information from the backend, database, and inspection records. Values refresh automatically." />
+          <div className="metrics-grid">
+            {[
+              [String(analytics.total ?? records.length).padStart(2, "0"), "Inspection records", "Database-backed"],
+              [String(analytics.pending ?? 0).padStart(2, "0"), "Awaiting model", "Pending inference"],
+              [modelReady ? "ONLINE" : "PENDING", "Model availability", "Backend-reported"],
+              [health?.database || "CHECKING", "Database", "Connection status"]
+            ].map(([value, label, sub]) => (
+              <div className="metric" key={label}><span className="metric-label">{label}</span><strong>{value}</strong><span className="metric-sub">{sub}</span></div>
+            ))}
+          </div>
+          <div className="analytics-grid">
+            <div className="chart-panel">
+              <div className="panel-heading"><div><span className="eyebrow">INSPECTION ACTIVITY</span><h3>Activity overview</h3></div><Activity /></div>
+              <div className="chart">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={analytics.activity || []}>
+                    <defs><linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#c3f36b" stopOpacity={.5} />
+                      <stop offset="100%" stopColor="#c3f36b" stopOpacity={0} />
+                    </linearGradient></defs>
+                    <CartesianGrid stroke="#deded8" vertical={false} />
+                    <XAxis dataKey="day" tickLine={false} axisLine={false} />
+                    <YAxis allowDecimals={false} tickLine={false} axisLine={false} />
+                    <Tooltip />
+                    <Area type="monotone" dataKey="inspections" stroke="#222" strokeWidth={2} fill="url(#fill)" />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+              <p className="fine-print">Based on actual inspection records returned by the API.</p>
+            </div>
+            <div className="records-panel">
+              <div className="panel-heading"><div><span className="eyebrow">DATABASE</span><h3>Recent inspections</h3></div><Database /></div>
+              {loading ? <p className="empty-state">Loading records...</p> :
+                records.length === 0 ? <p className="empty-state">No inspection records yet. Upload a PCB image to begin.</p> :
+                  records.slice(0, 7).map(record => (
+                    <div className="record-row" key={record.id}>
+                      <FileImage size={17} />
+                      <div><strong>{record.file_name}</strong><span>{new Date(record.created_at).toLocaleString()}</span></div>
+                      <small>{record.status}</small>
+                      {record.detections?.length > 0 && (
+                        <span className="record-detection-count">
+                          {record.detections.length} detections
+                        </span>
+                      )}
+                      {record.detections?.length > 0 && (
+                        <details className="record-detection-details">
+                          <summary>View results</summary>
+                          {record.detections.map((d, i) => (
+                            <div key={i}>
+                              <strong>{d.class_name.replaceAll("_", " ")}</strong>
+                              <span>{(d.confidence * 100).toFixed(1)}% confidence</span>
+                              <span>Box: {d.box.map(v => Math.round(v)).join(", ")}</span>
+                            </div>
+                          ))}
+                        </details>
+                      )}
+                    </div>
+                  ))}
+              <button className="refresh-button" onClick={refresh}><RefreshCw size={14} /> Refresh records</button>
+            </div>
+          </div>
+        </section>
+
+        <section className="workflow section-pad">
+          <SectionTitle eyebrow="06 / HOW IT WORKS"
+            title={<>A transparent path from<br /><em>pixels to insight.</em></>} />
+          <div className="workflow-list">
+            {stages.map(([number, title, description]) => (
+              <motion.div className="workflow-row" key={number} variants={reveal}
+                initial="hidden" whileInView="visible" viewport={{ once: true }}>
+                <span>{number}</span><h3>{title}</h3><p>{description}</p><ArrowUpRight size={18} />
+              </motion.div>
+            ))}
+          </div>
+        </section>
+
+        <section id="research" className="research-section">
+          <div className="research-image">
+            <img src="https://images.unsplash.com/photo-1518770660439-4636190af475?auto=format&fit=crop&w=1800&q=85" alt="Macro view of electronics" />
+          </div>
+          <div className="research-copy">
+            <span className="eyebrow">07 / RESEARCH & DEVELOPMENT</span>
+            <h2>Built on research.<br /><em>Designed for application.</em></h2>
+            <p>
+              The project uses a PCB defect dataset and a DINOv2-based DETR-style detector.
+              The research workflow includes board-level data splitting, high-resolution
+              tile generation, model fine-tuning, and a final evaluation process.
+            </p>
+            <div className="research-facts">
+              <div><strong>06</strong><span>DEFECT CLASSES</span></div>
+              <div><strong>518</strong><span>PATCH SIZE</span></div>
+              <div><strong>100</strong><span>OBJECT QUERIES</span></div>
+            </div>
+            <a href="#inspection" className="button-light">Explore inspection studio <ArrowUpRight size={16} /></a>
+          </div>
+        </section>
+
+        <section className="closing section-pad">
+          <span className="eyebrow">NANOVISION-AI / THE NEXT STEP</span>
+          <h2>Precision starts<br />with <em>what we see.</em></h2>
+          <a href="#home" className="underlined-link">Back to the beginning <ArrowUpRight size={16} /></a>
+        </section>
+      </main>
+
+      <footer>
+        <a className="brand" href="#home"><span className="brand-mark"><CircuitBoard size={20} /></span>NANOVISION<span className="brand-light">.AI</span></a>
+        <span>SEMICONDUCTOR INTELLIGENCE PLATFORM</span>
+        <span>Â© 2026 NANOVISION-AI</span>
+      </footer>
+
+      <button className="chat-launcher" onClick={() => setChatOpen(true)} aria-label="Open AI assistant">
+        <MessageCircle size={21} /><span>Ask Nano AI</span>
+      </button>
+
+      <AnimatePresence>
+        {chatOpen && (
+          <motion.div className="chat-window" initial={{ opacity: 0, y: 25, scale: .96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 20 }}>
+            <div className="chat-header">
+              <div><Bot /><span><strong>Nano AI Assistant</strong><small>PROJECT KNOWLEDGE ASSISTANT</small></span></div>
+              <button onClick={() => setChatOpen(false)} aria-label="Close assistant"><X /></button>
+            </div>
+            <div className="chat-messages">
+              {chat.length === 0 && (
+                <div className="chat-welcome">
+                  <Bot size={30} /><h3>Explore NANOVISION-AI.</h3>
+                  <p>Ask about the model architecture, dataset, defect classes, or inspection workflow.</p>
+                  <div className="suggestions">
+                    {["Explain DINOv2", "What defects can it detect?", "How does inspection work?"].map(q =>
+                      <button key={q} onClick={() => setMessage(q)}>{q}</button>)}
+                  </div>
+                </div>
+              )}
+              {chat.map((item, index) => <div key={index} className={`chat-bubble ${item.role}`}>{item.content}</div>)}
+              {chatBusy && <div className="chat-bubble assistant">Thinking...</div>}
+            </div>
+            <form className="chat-form" onSubmit={sendChat}>
+              <input value={message} onChange={e => setMessage(e.target.value)} placeholder="Ask about the project..." />
+              <button disabled={chatBusy || !message.trim()} aria-label="Send message"><Send size={17} /></button>
+            </form>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+export default App;
+
+
+===============================================================================================
+FILE NOT FOUND: frontend\src\App.css
+===============================================================================================
+Not present at expected path.
+
+===============================================================================================
+FILE NOT FOUND: frontend\src\index.css
+===============================================================================================
+Not present at expected path.
+
+===============================================================================================
+FILE: frontend\src\main.jsx
+===============================================================================================
+import React from "react";
+import ReactDOM from "react-dom/client";
+import App from "./App.jsx";
+import "./style.css";
+
+ReactDOM.createRoot(document.getElementById("root")).render(
+  <React.StrictMode><App /></React.StrictMode>
+);
+
+
+===============================================================================================
+FILE: frontend\package.json
+===============================================================================================
+{
+  "name": "nanovision-ai",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "latest",
+    "vite": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "framer-motion": "latest",
+    "lucide-react": "latest",
+    "recharts": "latest"
+  },
+  "devDependencies": {}
+}
+
+
+===============================================================================================
+FILE: frontend\vite.config.js
+===============================================================================================
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+  server: { port: 5173, host: "0.0.0.0" }
+});
+
+
+===============================================================================================
+ENVIRONMENT VARIABLE NAMES ONLY
+===============================================================================================
+DATABASE_URL
+GROQ_API_KEY
+GROQ_MODEL
+SUPABASE_BUCKET
+SUPABASE_SERVICE_ROLE_KEY
+SUPABASE_URL
+VITE_API_URL
+
+===============================================================================================
+RUNTIME AND PROJECT STRUCTURE
+===============================================================================================
+NODE:
+v25.6.1
+
+NPM:
+11.9.0
+
+PYTHON:
+Python 3.14.3
+
+GIT STATUS:
+?? .gitignore ?? README.md ?? backend/ ?? frontend/
+
+BACKEND SOURCE FILES:
+C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\inference.py C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\inference.py.before-batch-20261212-133705 C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\inference.py.before-raw-diagnostics-20261212-135559 C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\inference.py.compatibility-backup-20261212-125108 C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\main.py C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\main.py.20261212-115132.bak C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\main.py.20261212-123413.bak C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\__init__.py C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\__pycache__\inference.cpython-314.pyc C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\__pycache__\main.cpython-314.pyc C:\Users\Admin\Downloads\NANOVISION-AI\backend\app\__pycache__\__init__.cpython-314.pyc
+
+FRONTEND SOURCE FILES:
+C:\Users\Admin\Downloads\NANOVISION-AI\frontend\src\App.jsx C:\Users\Admin\Downloads\NANOVISION-AI\frontend\src\App.jsx.20261212-115132.bak C:\Users\Admin\Downloads\NANOVISION-AI\frontend\src\App.jsx.20261212-123413.bak C:\Users\Admin\Downloads\NANOVISION-AI\frontend\src\main.jsx C:\Users\Admin\Downloads\NANOVISION-AI\frontend\src\style.css C:\Users\Admin\Downloads\NANOVISION-AI\frontend\src\style.css.20261212-115618.bak
+

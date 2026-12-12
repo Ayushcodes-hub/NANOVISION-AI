@@ -1,0 +1,277 @@
+import os
+import uuid
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+from collections import Counter
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sqlalchemy import create_engine, Column, String, Integer, DateTime, Text, text
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+UPLOAD_DIR = BASE_DIR / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+
+if not DATABASE_URL:
+    DATABASE_URL = f"sqlite:///{(BASE_DIR / 'nanovision.db').as_posix()}"
+
+engine_args = {"pool_pre_ping": True}
+if DATABASE_URL.startswith("sqlite"):
+    engine_args["connect_args"] = {"check_same_thread": False}
+
+engine = create_engine(DATABASE_URL, **engine_args)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base = declarative_base()
+
+class Inspection(Base):
+    __tablename__ = "inspections"
+    id = Column(String, primary_key=True, index=True)
+    file_name = Column(String, nullable=False)
+    storage_path = Column(String, nullable=False)
+    content_type = Column(String, nullable=False)
+    file_size = Column(Integer, nullable=False)
+    status = Column(String, default="awaiting_model", nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    detections_json = Column(Text, default="[]")
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title="NANOVISION-AI API",
+    description="Semiconductor and PCB defect inspection platform API",
+    version="1.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "nanovision-inspections")
+supabase_client = None
+
+if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
+    try:
+        from supabase import create_client
+        supabase_client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+    except Exception as exc:
+        print("Supabase Storage initialization warning:", str(exc))
+
+def database_status():
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        return "supabase_postgres" if DATABASE_URL.startswith("postgresql") else "sqlite_local"
+    except Exception:
+        return "unavailable"
+
+def storage_status():
+    return "supabase_storage" if supabase_client else "local_storage"
+
+@app.get("/")
+def root():
+    return {
+        "name": "NANOVISION-AI",
+        "description": "Semiconductor and PCB visual intelligence platform",
+        "docs": "/docs"
+    }
+
+@app.get("/api/v1/health")
+def health():
+    db = database_status()
+    return {
+        "api": "online",
+        "model": "not_integrated",
+        "database": db,
+        "storage": storage_status(),
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+
+@app.get("/api/v1/model/status")
+def model_status():
+    return {
+        "status": "not_integrated",
+        "architecture": "DINOv2-Base-14 + custom DETR-style detector",
+        "image_size": 518,
+        "classes": [
+            "missing_hole", "mouse_bite", "open_circuit",
+            "short", "spur", "spurious_copper"
+        ],
+        "message": "Connect the trained checkpoint and inference adapter to enable predictions."
+    }
+
+@app.post("/api/v1/inspections")
+async def create_inspection(file: UploadFile = File(...)):
+    allowed = {"image/jpeg", "image/png", "image/webp"}
+    if file.content_type not in allowed:
+        raise HTTPException(status_code=415, detail="Upload a JPG, PNG, or WEBP image.")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+    if len(content) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Maximum upload size is 15 MB.")
+
+    inspection_id = str(uuid.uuid4())
+    safe_name = Path(file.filename or "pcb-image").name
+    extension = Path(safe_name).suffix.lower() or ".img"
+    object_name = f"{inspection_id}{extension}"
+    local_path = UPLOAD_DIR / object_name
+    local_path.write_bytes(content)
+    storage_path = str(local_path.relative_to(BASE_DIR))
+
+    if supabase_client:
+        try:
+            supabase_client.storage.from_(SUPABASE_BUCKET).upload(
+                object_name, content,
+                {"content-type": file.content_type, "upsert": "true"}
+            )
+            storage_path = f"{SUPABASE_BUCKET}/{object_name}"
+        except Exception as exc:
+            print("Supabase upload failed; local copy retained:", str(exc))
+
+    record = Inspection(
+        id=inspection_id,
+        file_name=safe_name,
+        storage_path=storage_path,
+        content_type=file.content_type,
+        file_size=len(content),
+        status="awaiting_model",
+        detections_json="[]"
+    )
+    db = SessionLocal()
+    try:
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Could not save inspection record.")
+    finally:
+        db.close()
+
+    return serialize_inspection(record)
+
+def serialize_inspection(record):
+    return {
+        "id": record.id,
+        "file_name": record.file_name,
+        "storage_path": record.storage_path,
+        "content_type": record.content_type,
+        "file_size": record.file_size,
+        "status": record.status,
+        "created_at": record.created_at.isoformat() if record.created_at else None,
+        "detections": []
+    }
+
+@app.get("/api/v1/inspections")
+def list_inspections():
+    db = SessionLocal()
+    try:
+        records = db.query(Inspection).order_by(Inspection.created_at.desc()).limit(100).all()
+        return [serialize_inspection(item) for item in records]
+    finally:
+        db.close()
+
+@app.get("/api/v1/inspections/{inspection_id}")
+def get_inspection(inspection_id: str):
+    db = SessionLocal()
+    try:
+        record = db.query(Inspection).filter(Inspection.id == inspection_id).first()
+        if not record:
+            raise HTTPException(status_code=404, detail="Inspection not found.")
+        return serialize_inspection(record)
+    finally:
+        db.close()
+
+@app.get("/api/v1/analytics/overview")
+def analytics_overview():
+    db = SessionLocal()
+    try:
+        records = db.query(Inspection).all()
+        counts = Counter()
+        today = datetime.now(timezone.utc).date()
+        for record in records:
+            created = record.created_at
+            if created:
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                counts[created.date().isoformat()] += 1
+
+        activity = []
+        for offset in range(6, -1, -1):
+            day = today - timedelta(days=offset)
+            activity.append({
+                "day": day.strftime("%a"),
+                "date": day.isoformat(),
+                "inspections": counts.get(day.isoformat(), 0)
+            })
+
+        return {
+            "total": len(records),
+            "pending": sum(1 for item in records if item.status == "awaiting_model"),
+            "activity": activity
+        }
+    finally:
+        db.close()
+
+class ChatRequest(BaseModel):
+    message: str
+
+@app.post("/api/v1/chat")
+def project_chat(request: ChatRequest):
+    question = request.message.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+    if len(question) > 4000:
+        raise HTTPException(status_code=413, detail="Message is too long.")
+
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(status_code=503, detail="Groq is not configured. Add GROQ_API_KEY to backend/.env.")
+
+    try:
+        from groq import Groq
+        client = Groq(api_key=api_key)
+        completion = client.chat.completions.create(
+            model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are Nano AI, the technical assistant for NANOVISION-AI. "
+                        "Explain the project accurately and clearly. The current research "
+                        "architecture is DINOv2 ViT-Base/14 with a custom DETR-style detector, "
+                        "100 object queries, six PCB defect classes, and 518x518 image tiles. "
+                        "The model is not yet integrated into the web backend, so never claim "
+                        "that uploaded images have already been analyzed. The platform stores "
+                        "inspection records and awaits model integration. Do not invent metrics."
+                    )
+                },
+                {"role": "user", "content": question}
+            ],
+            temperature=0.3,
+            max_tokens=900
+        )
+        reply = completion.choices[0].message.content or "I could not produce a response."
+        return {"reply": reply}
+    except Exception as exc:
+        print("Groq request failed:", str(exc))
+        raise HTTPException(status_code=502, detail="The Groq assistant request failed. Check the API key, model name, and account limits.")
+
